@@ -31,6 +31,7 @@ import {
   insertReservationIfFree,
   listAircraft,
   listCheckoutsForUser,
+  listFlightLogEdits,
   listFlightLogs,
   listInstructors,
   listMaintenance,
@@ -68,11 +69,13 @@ import {
   zonedTimeToUtc,
 } from "./time";
 import type { Aircraft, AppEnv, MaintenanceBlock, RateBasis, ReservationStatus, ScheduleEntry, User } from "./types";
+import { registerLogEdits } from "./routes_log_edit";
 import { registerPastFlights } from "./routes_past_flight";
 import { ORG_NAME, TIME_ZONE } from "./types";
 
 export function registerSchedule(app: Hono<AppEnv>): void {
   registerPastFlights(app);
+  registerLogEdits(app);
   app.get("/", async (c) => {
     const user = mustUser(c);
     const now = new Date();
@@ -843,6 +846,7 @@ async function renderLog(c: Context<AppEnv>, id: string, error: string | null): 
   const log = await getFlightLog(c.env.DB, id);
   if (!log) return c.notFound();
   if (user.role !== "admin" && log.pilotId !== user.id && log.instructorId !== user.id) return forbidden(c);
+  const edits = await listFlightLogEdits(c.env.DB, id);
   return c.html(
     document(
       <LogDetailPage
@@ -851,6 +855,7 @@ async function renderLog(c: Context<AppEnv>, id: string, error: string | null): 
         notice={pageNotice(c.req.query("notice"))}
         usingDevSecret={c.get("usingDevSecret")}
         log={log}
+        edits={edits}
         error={error}
       />,
     ),

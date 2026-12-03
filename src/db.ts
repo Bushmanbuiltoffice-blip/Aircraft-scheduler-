@@ -1115,6 +1115,126 @@ export async function pastFlightOverlap(
   return row != null;
 }
 
+export type FlightLogEditView = {
+  id: string;
+  editedByName: string | null;
+  editedAt: string;
+  note: string;
+};
+
+export async function listFlightLogEdits(db: D1Database, flightLogId: string): Promise<FlightLogEditView[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT e.id, e.edited_at, e.note, u.name AS edited_by_name
+       FROM flight_log_edits e
+       LEFT JOIN users u ON u.id = e.edited_by
+       WHERE e.flight_log_id = ?
+       ORDER BY e.edited_at DESC`,
+    )
+    .bind(flightLogId)
+    .all<{ id: string; edited_at: string; note: string; edited_by_name: string | null }>();
+  return results.map((row) => ({
+    id: row.id,
+    editedByName: row.edited_by_name,
+    editedAt: row.edited_at,
+    note: row.note,
+  }));
+}
+
+export async function saveFlightLogCorrection(
+  db: D1Database,
+  input: {
+    logId: string;
+    reservationId: string;
+    startsAt: string;
+    endsAt: string;
+    hobbsOut: number;
+    hobbsIn: number;
+    tachOut: number | null;
+    tachIn: number | null;
+    flightHours: number;
+    instructorId: string | null;
+    instructorRateCents: number;
+    instructorHours: number;
+    instructorCostCents: number;
+    aircraftCostCents: number;
+    groundHours: number | null;
+    groundRateCents: number | null;
+    groundCostCents: number | null;
+    totalCostCents: number;
+    fuelAddedGal: number | null;
+    oilAddedQt: number | null;
+    notes: string | null;
+    editedBy: string;
+    note: string;
+  },
+): Promise<void> {
+  const now = new Date().toISOString();
+  const statements = [
+    db
+      .prepare(
+        `UPDATE flight_logs SET
+           created_at = ?, hobbs_out = ?, hobbs_in = ?, tach_out = ?, tach_in = ?, flight_hours = ?,
+           instructor_id = ?, instructor_name = CASE WHEN ? IS NOT NULL THEN NULL ELSE instructor_name END,
+           instructor_rate_cents = ?, instructor_hours = ?, instructor_cost_cents = ?,
+           aircraft_cost_cents = ?, ground_hours = ?, ground_rate_cents = ?, ground_cost_cents = ?,
+           total_cost_cents = ?, fuel_added_gal = ?, oil_added_qt = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        input.startsAt,
+        input.hobbsOut,
+        input.hobbsIn,
+        input.tachOut,
+        input.tachIn,
+        input.flightHours,
+        input.instructorId,
+        input.instructorId,
+        input.instructorRateCents,
+        input.instructorHours,
+        input.instructorCostCents,
+        input.aircraftCostCents,
+        input.groundHours,
+        input.groundRateCents,
+        input.groundCostCents,
+        input.totalCostCents,
+        input.fuelAddedGal,
+        input.oilAddedQt,
+        input.logId,
+      ),
+    db
+      .prepare(
+        `UPDATE reservations SET
+           starts_at = ?, ends_at = ?, hobbs_out = ?, hobbs_in = ?, tach_out = ?, tach_in = ?,
+           instructor_id = ?, notes = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        input.startsAt,
+        input.endsAt,
+        input.hobbsOut,
+        input.hobbsIn,
+        input.tachOut,
+        input.tachIn,
+        input.instructorId,
+        input.notes,
+        now,
+        input.reservationId,
+      ),
+  ];
+  if (input.note) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO flight_log_edits (id, flight_log_id, edited_by, edited_at, note)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .bind(crypto.randomUUID(), input.logId, input.editedBy, now, input.note),
+    );
+  }
+  await db.batch(statements);
+}
+
 const FLIGHT_LOG_SELECT = `
   f.id, f.reservation_id, f.pilot_id, f.instructor_id, f.aircraft_id,
   f.hobbs_out, f.hobbs_in, f.tach_out, f.tach_in, f.flight_hours,

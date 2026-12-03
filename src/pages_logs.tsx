@@ -7,6 +7,7 @@ import { canMarkPaid, PaymentControl } from "./payment";
 import { meterWarnings } from "./domain";
 import { canAdjustGround } from "./bills";
 import { BillLinks } from "./pages_bills";
+import type { FlightLogEditView } from "./db";
 import { Layout, PageHead, RolePill, Warnings, type Viewer } from "./ui";
 
 export function LogsPage(props: {
@@ -51,6 +52,7 @@ export function LogDetailPage(props: {
   notice?: string | null;
   usingDevSecret: boolean;
   log: FlightLogView;
+  edits?: FlightLogEditView[];
   error?: string | null;
 }) {
   const log = props.log;
@@ -59,6 +61,7 @@ export function LogDetailPage(props: {
     <Layout title={`${log.tailNumber} log`} user={props.viewer} path={props.path} notice={props.notice} usingDevSecret={props.usingDevSecret}>
       <PageHead title={`${log.tailNumber} · ${formatHours(log.flightHours)} hr`} lede={formatDateTime(log.createdAt)}>
         <a class="btn" href={`/logs/${log.id}/record`}>Print flight record</a>
+        {props.viewer.role === "admin" ? <a class="btn secondary" href={`/logs/${log.id}/edit`}>Edit this flight</a> : null}
         <a class="btn secondary" href={`/reservations/${log.reservationId}`}>Reservation</a>
       </PageHead>
       {props.error ? <p class="alert" role="alert">{props.error}</p> : null}
@@ -114,6 +117,20 @@ export function LogDetailPage(props: {
             <p class="muted">Uses the instructor rate saved on this flight ({formatMoney(log.instructorRateCents)}/hr), the same rate as flight instruction. Does not change Hobbs or the aircraft charge.</p>
             <button class="btn secondary" type="submit">Save ground instruction</button>
           </form>
+        </section>
+      ) : null}
+      {props.edits && props.edits.length ? (
+        <section class="card card-pad" id="flight-edits">
+          <h2>Edits</h2>
+          <ul class="plain">
+            {props.edits.map((edit) => (
+              <li>
+                <strong>{formatDateTime(edit.editedAt)}</strong>
+                {edit.editedByName ? ` · ${edit.editedByName}` : ""}
+                <div>{edit.note}</div>
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
       {canEditOil ? (
