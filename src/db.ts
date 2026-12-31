@@ -1016,7 +1016,24 @@ export type PastFlightRow = {
   createdBy: string;
 };
 
-/** Writes a completed flight without moving the airplane's current Hobbs or tach, and without writing TBX. */
+/** Raise the airplane's current meters when a saved reading is higher. Never lowers them, and never writes TBX. */
+function raiseAircraftMeters(
+  db: D1Database,
+  aircraftId: string,
+  hobbsIn: number,
+  tachIn: number | null,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE aircraft
+       SET hobbs = CASE WHEN hobbs IS NULL OR hobbs < ? THEN ? ELSE hobbs END,
+           tach = CASE WHEN ? IS NOT NULL AND (tach IS NULL OR tach < ?) THEN ? ELSE tach END
+       WHERE id = ?`,
+    )
+    .bind(hobbsIn, hobbsIn, tachIn, tachIn, tachIn, aircraftId);
+}
+
+/** Writes a completed flight. If its Hobbs-in or tach-in is higher than the airplane's current meters, those meters move up. Never writes TBX. */
 export async function insertPastFlight(db: D1Database, row: PastFlightRow): Promise<void> {
   const now = new Date().toISOString();
   await db.batch([
@@ -1080,6 +1097,7 @@ export async function insertPastFlight(db: D1Database, row: PastFlightRow): Prom
         row.billingStatus,
         row.billingNote,
       ),
+    raiseAircraftMeters(db, row.aircraftId, row.hobbsIn, row.tachIn),
   ]);
 }
 
@@ -1232,6 +1250,16 @@ export async function saveFlightLogCorrection(
         .bind(crypto.randomUUID(), input.logId, input.editedBy, now, input.note),
     );
   }
+  statements.push(
+    db
+      .prepare(
+        `UPDATE aircraft
+         SET hobbs = CASE WHEN hobbs IS NULL OR hobbs < ? THEN ? ELSE hobbs END,
+             tach = CASE WHEN ? IS NOT NULL AND (tach IS NULL OR tach < ?) THEN ? ELSE tach END
+         WHERE id = (SELECT aircraft_id FROM flight_logs WHERE id = ?)`,
+      )
+      .bind(input.hobbsIn, input.hobbsIn, input.tachIn, input.tachIn, input.tachIn, input.logId),
+  );
   await db.batch(statements);
 }
 
