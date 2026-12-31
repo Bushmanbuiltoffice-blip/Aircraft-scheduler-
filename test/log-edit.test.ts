@@ -2,6 +2,8 @@ import { env, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { hashPassword, newToken } from "../src/auth";
 import { insertAircraft, insertUser } from "../src/db";
+import { replaceInsurancePdf } from "../src/documents";
+import { giveSignedAgreement } from "./agreement_fixture";
 import { amountsChanged, flightAmountsLocked, parseLogEdit } from "../src/log_edit";
 import { addDays, formatDateTime, todayInZone, zonedTimeToUtc } from "../src/time";
 import { pdfText } from "../src/text_pdf";
@@ -17,6 +19,9 @@ async function reset(): Promise<void> {
     DELETE FROM flight_log_edits;
     DELETE FROM flight_logs;
     DELETE FROM reservations;
+    DELETE FROM agreement_signatures;
+    DELETE FROM user_document_chunks;
+    DELETE FROM user_documents;
     DELETE FROM sessions;
     DELETE FROM aircraft;
     DELETE FROM users;
@@ -350,5 +355,94 @@ describe("admin edit of a finished flight", () => {
     expect(outsideRow?.flight_hours).toBeCloseTo(3);
     const outsideReservation = await db().prepare("SELECT starts_at FROM reservations WHERE id = ?").bind(outside.reservationId).first<{ starts_at: string }>();
     expect(outsideReservation?.starts_at).toBe(outsideRow?.created_at);
+  });
+
+  it("moves the airplane meters up when an edit raises Hobbs or tach, and does not roll them back", async () => {
+    const admin = await makeUser({ email: "kyle@example.com", name: "Kyle Bushman", role: "admin" });
+    const renter = await makeUser({ email: "renter@example.com", name: "Rita Renter", role: "renter" });
+    const aircraft = await makeAircraft();
+    const day = addDays(todayInZone(), -2);
+    const flight = await insertCheckedIn({
+      aircraftId: aircraft.id,
+      pilotId: renter.id,
+      instructorId: null,
+      createdBy: admin.id,
+      startsAt: zonedTimeToUtc(`${day}T09:00`).toISOString(),
+      endsAt: zonedTimeToUtc(`${day}T11:00`).toISOString(),
+      external: true,
+    });
+    const adminCookie = await login(admin.email);
+    const raised = await post(
+      `/logs/${flight.logId}/edit`,
+      {
+        starts_at: `${day}T09:00`,
+        ends_at: `${day}T11:00`,
+        hobbs_out: "400.0",
+        hobbs_in: "412.5",
+        tach_out: "300.0",
+        tach_in: "310.2",
+        instructor_id: "",
+        ground_hours: "",
+        fuel_added_gal: "",
+        oil_added_qt: "",
+        notes: "Corrected meters",
+      },
+      adminCookie,
+    );
+    expect(raised.status).toBe(303);
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 412.5, tach: 310.2 });
+    expect(await (await get("/aircraft", adminCookie)).text()).toContain("Hobbs 412.5 · Tach 310.2");
+
+    const older = await insertCheckedIn({
+      aircraftId: aircraft.id,
+      pilotId: renter.id,
+      instructorId: null,
+      createdBy: admin.id,
+      startsAt: zonedTimeToUtc(`${addDays(todayInZone(), -6)}T09:00`).toISOString(),
+      endsAt: zonedTimeToUtc(`${addDays(todayInZone(), -6)}T11:00`).toISOString(),
+      external: true,
+    });
+    const olderDay = addDays(todayInZone(), -6);
+    const lowered = await post(
+      `/logs/${older.logId}/edit`,
+      {
+        starts_at: `${olderDay}T09:00`,
+        ends_at: `${olderDay}T11:00`,
+        hobbs_out: "100.0",
+        hobbs_in: "101.4",
+        tach_out: "80.0",
+        tach_in: "81.0",
+        instructor_id: "",
+        ground_hours: "",
+        fuel_added_gal: "",
+        oil_added_qt: "",
+        notes: "Older flight",
+      },
+      adminCookie,
+    );
+    expect(lowered.status).toBe(303);
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 412.5, tach: 310.2 });
+
+    await giveSignedAgreement(db(), renter);
+    await replaceInsurancePdf(db(), {
+      userId: renter.id,
+      fileName: "sample-insurance.pdf",
+      bytes: new TextEncoder().encode("%PDF-1.4\n"),
+      uploadedBy: renter.id,
+    });
+    const reservationId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    await db()
+      .prepare(
+        `INSERT INTO reservations (id, aircraft_id, pilot_id, instructor_id, starts_at, ends_at, status, rate_basis, notes, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, NULL, ?, ?, 'scheduled', 'wet', NULL, ?, ?, ?)`,
+      )
+      .bind(reservationId, aircraft.id, renter.id, `${addDays(todayInZone(), 1)}T18:00:00.000Z`, `${addDays(todayInZone(), 1)}T20:00:00.000Z`, admin.id, now, now)
+      .run();
+    const checkout = await (await get(`/reservations/${reservationId}`, adminCookie)).text();
+    expect(checkout).toContain('name="hobbs_out"');
+    expect(checkout).toContain('value="412.5"');
+    expect(checkout).toContain('value="310.2"');
+    expect((await db().prepare("SELECT COUNT(*) AS n FROM tbx_entries").first<{ n: number }>())?.n).toBe(0);
   });
 });

@@ -2,6 +2,8 @@ import { env, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { hashPassword, newToken } from "../src/auth";
 import { insertAircraft, insertUser } from "../src/db";
+import { replaceInsurancePdf } from "../src/documents";
+import { giveSignedAgreement } from "./agreement_fixture";
 import { parsePastFlight, type PastFlightForm } from "../src/past_flight";
 import { addDays, todayInZone } from "../src/time";
 import { pdfText } from "../src/text_pdf";
@@ -19,6 +21,8 @@ async function reset(): Promise<void> {
     DELETE FROM maintenance_blocks;
     DELETE FROM aircraft_checkouts;
     DELETE FROM agreement_signatures;
+    DELETE FROM user_document_chunks;
+    DELETE FROM user_documents;
     DELETE FROM sessions;
     DELETE FROM aircraft;
     DELETE FROM users;
@@ -255,6 +259,7 @@ describe("admin past flights", () => {
     expect(row?.flight_hours).toBeCloseTo(1.4);
     expect(row?.ground_hours).toBeCloseTo(1.5);
     const meters = await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first<{ hobbs: number; tach: number }>();
+    // 101.4 / 81.0 is below the airplane's current 400 / 300, so the meters stay put.
     expect(meters).toEqual({ hobbs: 400, tach: 300 });
     expect((await db().prepare("SELECT COUNT(*) AS n FROM tbx_entries").first<{ n: number }>())?.n).toBe(0);
     expect((await db().prepare("SELECT COUNT(*) AS n FROM email_outbox").first<{ n: number }>())?.n).toBe(0);
@@ -318,5 +323,130 @@ describe("admin past flights", () => {
     expect(overlapped.status).toBe(303);
     expect(overlapped.headers.get("location")).toContain("notice=past-flight-overlap");
     expect((await db().prepare("SELECT COUNT(*) AS n FROM flight_logs").first<{ n: number }>())?.n).toBe(3);
+  });
+
+  it("moves the airplane meters up for a newer past flight and leaves them for an older lower flight", async () => {
+    const admin = await makeUser({ email: "kyle@example.com", name: "Kyle Bushman", role: "admin", instructorRateCents: null });
+    const renter = await makeUser({ email: "renter@example.com", name: "Rita Renter", role: "renter" });
+    const aircraft = await makeAircraft();
+    const adminCookie = await login(admin.email);
+    const yesterday = addDays(todayInZone(), -1);
+
+    const newer = await post(
+      "/logs/new",
+      fields({
+        aircraftId: aircraft.id,
+        pilotId: renter.id,
+        date: yesterday,
+        billing: "external",
+        hobbsOut: "400.0",
+        hobbsIn: "412.5",
+        tachOut: "300.0",
+        tachIn: "310.2",
+      }),
+      adminCookie,
+    );
+    expect(newer.status).toBe(303);
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 412.5, tach: 310.2 });
+    expect(await (await get("/aircraft", adminCookie)).text()).toContain("Hobbs 412.5 · Tach 310.2");
+
+    const reservationId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const start = `${addDays(todayInZone(), 1)}T18:00:00.000Z`;
+    const end = `${addDays(todayInZone(), 1)}T20:00:00.000Z`;
+    await giveSignedAgreement(db(), renter);
+    await replaceInsurancePdf(db(), {
+      userId: renter.id,
+      fileName: "sample-insurance.pdf",
+      bytes: new TextEncoder().encode("%PDF-1.4\n"),
+      uploadedBy: renter.id,
+    });
+    await db()
+      .prepare(
+        `INSERT INTO reservations (id, aircraft_id, pilot_id, instructor_id, starts_at, ends_at, status, rate_basis, notes, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, NULL, ?, ?, 'scheduled', 'wet', NULL, ?, ?, ?)`,
+      )
+      .bind(reservationId, aircraft.id, renter.id, start, end, admin.id, now, now)
+      .run();
+    const checkout = await (await get(`/reservations/${reservationId}`, adminCookie)).text();
+    expect(checkout).toContain('name="hobbs_out"');
+    expect(checkout).toContain('value="412.5"');
+    expect(checkout).toContain('value="310.2"');
+    expect(checkout).toContain("Hobbs 412.5 · Tach 310.2");
+
+    const older = await post(
+      "/logs/new",
+      fields({
+        aircraftId: aircraft.id,
+        pilotId: renter.id,
+        date: addDays(todayInZone(), -4),
+        billing: "external",
+        hobbsOut: "100.0",
+        hobbsIn: "101.4",
+        tachOut: "80.0",
+        tachIn: "81.0",
+      }),
+      adminCookie,
+    );
+    expect(older.status).toBe(303);
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 412.5, tach: 310.2 });
+    const still = await (await get(`/reservations/${reservationId}`, adminCookie)).text();
+    expect(still).toContain('value="412.5"');
+    expect(still).toContain('value="310.2"');
+    expect((await db().prepare("SELECT COUNT(*) AS n FROM tbx_entries").first<{ n: number }>())?.n).toBe(0);
+  });
+
+  it("raises a stale airplane meter to the highest saved flight and does not lower a higher meter", async () => {
+    const admin = await makeUser({ email: "kyle@example.com", name: "Kyle Bushman", role: "admin", instructorRateCents: null });
+    const renter = await makeUser({ email: "renter@example.com", name: "Rita Renter", role: "renter" });
+    const aircraft = await makeAircraft();
+    const otherId = crypto.randomUUID();
+    await db()
+      .prepare(
+        `INSERT INTO aircraft (id, tail_number, make, model, year, hourly_wet_cents, hourly_dry_cents, default_rate, status, hobbs, tach, notes, created_at)
+         VALUES (?, 'N99999', 'Cessna', '172C', 1962, 15500, NULL, 'wet', 'available', 500, 400, NULL, ?)`,
+      )
+      .bind(otherId, new Date().toISOString())
+      .run();
+    const other = { id: otherId };
+    const now = "2026-06-01T12:00:00.000Z";
+    for (const plane of [
+      { id: aircraft.id, hobbsIn: 412.5, tachIn: 310.2 },
+      { id: other.id, hobbsIn: 120, tachIn: 90 },
+    ]) {
+      const reservationId = crypto.randomUUID();
+      await db()
+        .prepare(
+          `INSERT INTO reservations (id, aircraft_id, pilot_id, instructor_id, starts_at, ends_at, status, rate_basis, hobbs_out, tach_out, hobbs_in, tach_in, notes, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, NULL, ?, ?, 'checked_in', 'wet', ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        )
+        .bind(reservationId, plane.id, renter.id, now, "2026-06-01T14:00:00.000Z", plane.hobbsIn - 1, plane.tachIn - 1, plane.hobbsIn, plane.tachIn, admin.id, now, now)
+        .run();
+      await db()
+        .prepare(
+          `INSERT INTO flight_logs (
+             id, reservation_id, pilot_id, instructor_id, aircraft_id, hobbs_out, hobbs_in, tach_out, tach_in, flight_hours,
+             aircraft_rate_cents, aircraft_cost_cents, instructor_rate_cents, instructor_hours, instructor_cost_cents,
+             total_cost_cents, rate_basis, created_at, paid, billing_status
+           ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, 0, 0, 0, 0, 0, 0, 'wet', ?, 0, 'external')`,
+        )
+        .bind(crypto.randomUUID(), reservationId, renter.id, plane.id, plane.hobbsIn - 1, plane.hobbsIn, plane.tachIn - 1, plane.tachIn, now)
+        .run();
+    }
+    // The first airplane is still on the meters from before that flight was saved.
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 400, tach: 300 });
+
+    const migrations = (env as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }).TEST_MIGRATIONS;
+    const sync = migrations.find((item) => item.name === "0016_sync_aircraft_meters.sql" || item.name.endsWith("0016_sync_aircraft_meters.sql"));
+    expect(sync?.queries.length).toBeGreaterThan(0);
+    const apply = async () => {
+      for (const query of sync?.queries ?? []) await db().prepare(query).run();
+    };
+    await apply();
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 412.5, tach: 310.2 });
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(other.id).first()).toEqual({ hobbs: 500, tach: 400 });
+    await apply();
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(aircraft.id).first()).toEqual({ hobbs: 412.5, tach: 310.2 });
+    expect(await db().prepare("SELECT hobbs, tach FROM aircraft WHERE id = ?").bind(other.id).first()).toEqual({ hobbs: 500, tach: 400 });
   });
 });
